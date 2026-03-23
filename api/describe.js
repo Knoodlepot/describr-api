@@ -1,17 +1,36 @@
+import { kv } from "@vercel/kv";
+import { verifyIntegrityToken } from "./verify-integrity.js";
+
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method not allowed" });
   }
 
-  // Validate shared secret
+  // Validate shared secret (fast check, first line of defence)
   const clientSecret = req.headers["x-describr-key"];
   if (!clientSecret || clientSecret !== process.env.DESCRIBR_SECRET) {
     return res.status(401).json({ error: "Unauthorized" });
   }
 
-  const { image } = req.body;
-  if (!image) {
-    return res.status(400).json({ error: "Missing image" });
+  const { image, deviceId, tier, integrityToken } = req.body;
+
+  // Validate Play Integrity token (confirms genuine, unmodified app)
+  if (!integrityToken || !(await verifyIntegrityToken(integrityToken))) {
+    return res.status(403).json({ error: "Request could not be verified." });
+  }
+  if (!image || !deviceId || !tier) {
+    return res.status(400).json({ error: "Missing required fields" });
+  }
+
+  // Enforce 30/day cap for Pro tier
+  if (tier === "PRO") {
+    const today = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
+    const key = `usage:${deviceId}:${today}`;
+    const count = (await kv.get(key)) ?? 0;
+    if (count >= 30) {
+      return res.status(429).json({ error: "Daily limit reached. Upgrade to Pro+ for unlimited descriptions." });
+    }
+    await kv.set(key, count + 1, { ex: 86400 }); // expires after 24h
   }
 
   try {
